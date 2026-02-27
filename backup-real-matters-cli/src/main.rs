@@ -3,7 +3,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use backup_real_matters_core::scanner::{ScannedFile, scan_files};
+use backup_real_matters_core::hash::sha256_file;
+use backup_real_matters_core::scanner::scan_files;
 use backup_real_matters_core::{
     AppConfig, BackupEngine, BackupProgress, RestoreRequest, UploadBatchProgress, UploadPhase,
 };
@@ -36,9 +37,9 @@ enum Commands {
         /// Skip the GC phase
         #[arg(long)]
         no_gc: bool,
-        /// Preview candidate files only (no upload/snapshot/GC)
-        #[arg(long)]
-        dry_run: bool,
+        /// Preview snapshot file changes only (no upload/snapshot/GC)
+        #[arg(long = "dry")]
+        dry: bool,
         /// Send a desktop notification
         #[arg(long)]
         notify: bool,
@@ -105,19 +106,22 @@ async fn main() -> Result<()> {
             println!("config_ready: {}", dir.display());
             println!("index_db: {}", engine.db().db_path().display());
         }
-        Commands::Run {
-            no_gc,
-            dry_run,
-            notify,
-        } => {
+        Commands::Run { no_gc, dry, notify } => {
             let config = AppConfig::load(cli.config_dir)?;
-            if dry_run {
-                let files = scan_files(&config)?;
-                print!("{}", format_dry_run_report(&files));
+            if dry {
+                let engine = BackupEngine::from_config(config.clone()).await?;
+                let dry_diff = compute_dry_run_diff(&engine, &config).await?;
+                print!("{}", format_dry_run_report(&dry_diff));
                 return Ok(());
             }
 
             let engine = BackupEngine::from_config(config).await?;
+            let base_snapshot_id = engine
+                .list_snapshots(1)
+                .await?
+                .into_iter()
+                .next()
+                .map(|s| s.id);
             let mut hash_reported = 0usize;
             let mut upload_reported = 0usize;
             let result = engine
@@ -152,6 +156,10 @@ async fn main() -> Result<()> {
                 println!("gc_removed_mappings: {}", gc.removed_mappings);
                 println!("gc_removed_objects: {}", gc.removed_objects);
             }
+            let committed_diff =
+                compute_committed_snapshot_diff(&engine, base_snapshot_id, result.snapshot_id)
+                    .await?;
+            print!("{}", format_run_report(base_snapshot_id, &committed_diff));
 
             if notify {
                 notify_desktop(
@@ -450,26 +458,109 @@ fn shell_escape(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-fn format_dry_run_report(files: &[ScannedFile]) -> String {
-    let total_bytes: i64 = files.iter().map(|f| f.size).sum();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DryRunDiff {
+    base_snapshot_id: Option<i64>,
+    diff: SnapshotDiff,
+}
+
+async fn compute_dry_run_diff(engine: &BackupEngine, config: &AppConfig) -> Result<DryRunDiff> {
+    let scanned = scan_files(config)?;
+    let mut current_map = BTreeMap::new();
+    for file in scanned {
+        let hash = sha256_file(&file.path).await.with_context(|| {
+            format!(
+                "failed to hash file for dry preview: {}",
+                file.path.display()
+            )
+        })?;
+        current_map.insert(file.path.to_string_lossy().to_string(), hash);
+    }
+
+    let latest_snapshot = engine.list_snapshots(1).await?.into_iter().next();
+    let (base_snapshot_id, previous_map) = match latest_snapshot {
+        Some(snapshot) => {
+            let previous_map: BTreeMap<String, String> = engine
+                .list_snapshot_files(snapshot.id)
+                .await?
+                .into_iter()
+                .map(|f| (f.file_path, f.file_hash))
+                .collect();
+            (Some(snapshot.id), previous_map)
+        }
+        None => (None, BTreeMap::new()),
+    };
+
+    let diff = compute_path_hash_diff(&previous_map, &current_map);
+    Ok(DryRunDiff {
+        base_snapshot_id,
+        diff,
+    })
+}
+
+async fn compute_committed_snapshot_diff(
+    engine: &BackupEngine,
+    base_snapshot_id: Option<i64>,
+    snapshot_id: i64,
+) -> Result<SnapshotDiff> {
+    let current_files = engine.list_snapshot_files(snapshot_id).await?;
+    let previous_files = match base_snapshot_id {
+        Some(id) => engine.list_snapshot_files(id).await?,
+        None => Vec::new(),
+    };
+    Ok(compute_snapshot_diff(&previous_files, &current_files))
+}
+
+fn format_dry_run_report(dry_diff: &DryRunDiff) -> String {
     let mut out = String::new();
-    out.push_str("dry_run: true\n");
-    out.push_str(&format!("candidate_files: {}\n", files.len()));
-    out.push_str(&format!(
-        "candidate_size: {}\n",
-        format_size_with_bytes(total_bytes)
+    out.push_str("dry: true\n");
+    out.push_str(&format_snapshot_change_report(
+        dry_diff.base_snapshot_id,
+        &dry_diff.diff,
     ));
-    out.push_str(
-        "note: these files will be written into this snapshot; if a content hash already exists, the remote object will be reused and not uploaded again.\n",
-    );
-    for file in files {
-        out.push_str(&format!(
-            "{}\n  size={}\tmtime={}\tbirth={}\n",
-            file.path.display(),
-            format_size_with_bytes(file.size),
-            file.mtime,
-            file.birth
-        ));
+    out
+}
+
+fn format_run_report(base_snapshot_id: Option<i64>, diff: &SnapshotDiff) -> String {
+    let mut out = String::new();
+    out.push_str("dry: false\n");
+    out.push_str(&format_snapshot_change_report(base_snapshot_id, diff));
+    out
+}
+
+fn format_snapshot_change_report(base_snapshot_id: Option<i64>, diff: &SnapshotDiff) -> String {
+    let total_changed = diff.added.len() + diff.deleted.len() + diff.modified.len();
+    let mut out = String::new();
+    match base_snapshot_id {
+        Some(id) => out.push_str(&format!("base_snapshot: {id}\n")),
+        None => out.push_str("base_snapshot: none\n"),
+    }
+    out.push_str(&format!("added_count: {}\n", diff.added.len()));
+    out.push_str(&format!("deleted_count: {}\n", diff.deleted.len()));
+    out.push_str(&format!("modified_count: {}\n", diff.modified.len()));
+    out.push_str(&format!("changed_files: {total_changed}\n"));
+    if total_changed == 0 {
+        out.push_str("no_changes: true\n");
+        return out;
+    }
+
+    if !diff.added.is_empty() {
+        out.push_str("[added]\n");
+        for (path, hash) in &diff.added {
+            out.push_str(&format!("+ {}\thash={}\n", path, hash));
+        }
+    }
+    if !diff.deleted.is_empty() {
+        out.push_str("[deleted]\n");
+        for (path, hash) in &diff.deleted {
+            out.push_str(&format!("- {}\thash={}\n", path, hash));
+        }
+    }
+    if !diff.modified.is_empty() {
+        out.push_str("[modified]\n");
+        for (path, hash_a, hash_b) in &diff.modified {
+            out.push_str(&format!("~ {}\tfrom={}\tto={}\n", path, hash_a, hash_b));
+        }
     }
     out
 }
@@ -555,9 +646,16 @@ fn compute_snapshot_diff(
         .map(|f| (f.file_path.clone(), f.file_hash.clone()))
         .collect();
 
+    compute_path_hash_diff(&map_a, &map_b)
+}
+
+fn compute_path_hash_diff(
+    map_a: &BTreeMap<String, String>,
+    map_b: &BTreeMap<String, String>,
+) -> SnapshotDiff {
     let mut added = Vec::new();
     let mut modified = Vec::new();
-    for (path, hash_b) in &map_b {
+    for (path, hash_b) in map_b {
         match map_a.get(path) {
             None => added.push((path.clone(), hash_b.clone())),
             Some(hash_a) if hash_a != hash_b => {
@@ -568,7 +666,7 @@ fn compute_snapshot_diff(
     }
 
     let mut deleted = Vec::new();
-    for (path, hash_a) in &map_a {
+    for (path, hash_a) in map_a {
         if !map_b.contains_key(path) {
             deleted.push((path.clone(), hash_a.clone()));
         }
@@ -584,8 +682,6 @@ fn compute_snapshot_diff(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use backup_real_matters_core::scanner::ScannedFile;
-    use std::path::PathBuf;
 
     #[test]
     fn shell_escape_quotes_for_systemd_execstart() {
@@ -596,30 +692,60 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_report_contains_summary_and_files() {
-        let files = vec![
-            ScannedFile {
-                path: PathBuf::from("/tmp/a.txt"),
-                size: 10,
-                mtime: 100,
-                ctime: 90,
-                birth: 80,
+    fn dry_report_contains_only_diff_sections() {
+        let dry_diff = DryRunDiff {
+            base_snapshot_id: Some(12),
+            diff: SnapshotDiff {
+                added: vec![("/tmp/c.txt".to_string(), "hc".to_string())],
+                deleted: vec![("/tmp/a.txt".to_string(), "ha".to_string())],
+                modified: vec![("/tmp/b.txt".to_string(), "h1".to_string(), "h2".to_string())],
             },
-            ScannedFile {
-                path: PathBuf::from("/tmp/b.txt"),
-                size: 20,
-                mtime: 200,
-                ctime: 100,
-                birth: 70,
-            },
-        ];
+        };
 
-        let report = format_dry_run_report(&files);
-        assert!(report.contains("dry_run: true"));
-        assert!(report.contains("candidate_files: 2"));
-        assert!(report.contains("candidate_size: 30 B (30 bytes)"));
-        assert!(report.contains("/tmp/a.txt\n  size=10 B (10 bytes)\tmtime=100\tbirth=80"));
-        assert!(report.contains("/tmp/b.txt\n  size=20 B (20 bytes)\tmtime=200\tbirth=70"));
+        let report = format_dry_run_report(&dry_diff);
+        assert!(report.contains("dry: true"));
+        assert!(report.contains("base_snapshot: 12"));
+        assert!(report.contains("added_count: 1"));
+        assert!(report.contains("deleted_count: 1"));
+        assert!(report.contains("modified_count: 1"));
+        assert!(report.contains("changed_files: 3"));
+        assert!(report.contains("[added]\n+ /tmp/c.txt\thash=hc"));
+        assert!(report.contains("[deleted]\n- /tmp/a.txt\thash=ha"));
+        assert!(report.contains("[modified]\n~ /tmp/b.txt\tfrom=h1\tto=h2"));
+    }
+
+    #[test]
+    fn dry_report_marks_no_changes() {
+        let dry_diff = DryRunDiff {
+            base_snapshot_id: None,
+            diff: SnapshotDiff {
+                added: vec![],
+                deleted: vec![],
+                modified: vec![],
+            },
+        };
+
+        let report = format_dry_run_report(&dry_diff);
+        assert!(report.contains("base_snapshot: none"));
+        assert!(report.contains("changed_files: 0"));
+        assert!(report.contains("no_changes: true"));
+        assert!(!report.contains("[added]"));
+    }
+
+    #[test]
+    fn run_report_contains_diff_sections() {
+        let diff = SnapshotDiff {
+            added: vec![("/tmp/c.txt".to_string(), "hc".to_string())],
+            deleted: vec![("/tmp/a.txt".to_string(), "ha".to_string())],
+            modified: vec![("/tmp/b.txt".to_string(), "h1".to_string(), "h2".to_string())],
+        };
+        let report = format_run_report(Some(20), &diff);
+        assert!(report.contains("dry: false"));
+        assert!(report.contains("base_snapshot: 20"));
+        assert!(report.contains("changed_files: 3"));
+        assert!(report.contains("[added]\n+ /tmp/c.txt\thash=hc"));
+        assert!(report.contains("[deleted]\n- /tmp/a.txt\thash=ha"));
+        assert!(report.contains("[modified]\n~ /tmp/b.txt\tfrom=h1\tto=h2"));
     }
 
     #[test]
@@ -684,6 +810,21 @@ mod tests {
             diff.modified,
             vec![("/a".to_string(), "h1".to_string(), "h1x".to_string())]
         );
+    }
+
+    #[test]
+    fn run_accepts_dry_flag() {
+        let cli = Cli::try_parse_from(["backup-real-matters-cli", "run", "--dry"]).expect("parse");
+        match cli.command {
+            Commands::Run { dry, .. } => assert!(dry),
+            _ => panic!("expected run command"),
+        }
+    }
+
+    #[test]
+    fn run_rejects_dry_run_flag() {
+        let parsed = Cli::try_parse_from(["backup-real-matters-cli", "run", "--dry-run"]);
+        assert!(parsed.is_err());
     }
 
     #[test]

@@ -102,10 +102,12 @@ $EDITOR ~/.config/backup-real-matters/ignores.conf
 backup-real-matters-cli run
 ```
 
-如需先看“本次会备份哪些文件”：
+运行时会输出相对上一快照的 `added/deleted/modified` 文件清单。
+
+如需先看“相对最新快照会新增/删除/修改哪些文件”：
 
 ```bash
-backup-real-matters-cli run --dry-run
+backup-real-matters-cli run --dry
 ```
 
 ### 4) 查看快照
@@ -187,9 +189,9 @@ mtime_created_equal_threshold_secs=3
 ## CLI 命令总览
 
 - `init [--force]`：初始化配置模板
-- `run [--no-gc] [--notify]`：执行一次备份
+- `run [--no-gc] [--notify]`：执行一次备份，并输出相对上一快照的新增/删除/修改文件列表
 - `run` 过程中会输出 hashing / upload 进度（stderr）
-- `run --dry-run`：仅预览本次将纳入快照的文件列表（不上传、不写快照、不执行 GC）
+- `run --dry`：仅预览“相对最新快照”的新增/删除/修改文件列表（不上传、不写快照、不执行 GC）
 - `gc`：只执行 GC
 - `snapshots [--limit N]`：列出快照（含 `added/deleted/modified`）
 - `diff <snapshot_a> <snapshot_b>`：输出两个快照（A -> B）的新增/删除/修改文件明细
