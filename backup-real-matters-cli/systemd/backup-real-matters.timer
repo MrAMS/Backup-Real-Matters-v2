@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Backup Real Matters daily
+
+[Timer]
+OnCalendar={{ON_CALENDAR}}
+Unit=backup-real-matters.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target
